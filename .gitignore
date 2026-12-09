@@ -5,6 +5,7 @@ __pycache__/
 downloads/
 outputs/
 .douyin-*/
+.douyin-history.sqlite3*
 share.txt
 links.txt
 *.log

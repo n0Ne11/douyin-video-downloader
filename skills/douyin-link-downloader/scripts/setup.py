@@ -12,6 +12,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--venv", type=Path, default=Path(".douyin-venv"),
                         help="Virtual environment directory, relative to the current project by default")
+    parser.add_argument("--no-browser", action="store_true",
+                        help="Install the Python dependencies without downloading Chromium")
     args = parser.parse_args()
     if sys.version_info < (3, 11):
         parser.error("Python 3.11 or later is required; Python 3.12 is tested.")
@@ -29,14 +31,16 @@ def main():
             venv.EnvBuilder(with_pip=True).create(location)
         subprocess.run(
             [str(interpreter), "-m", "pip", "--disable-pip-version-check", "install",
-             "--no-input", "--no-cache-dir", "-r", str(requirements)],
+             "--no-input", "--no-cache-dir", "--require-hashes", "--only-binary=:all:",
+             "-r", str(requirements)],
             check=True,
         )
-        subprocess.run(
-            [str(interpreter), "-m", "playwright", "install", "--only-shell", "chromium"],
-            env=browser_environment,
-            check=True,
-        )
+        if not args.no_browser:
+            subprocess.run(
+                [str(interpreter), "-m", "playwright", "install", "--only-shell", "chromium"],
+                env=browser_environment,
+                check=True,
+            )
     except (OSError, subprocess.CalledProcessError):
         print("Runtime setup failed. See the dependency installation error above.", file=sys.stderr)
         return 1
