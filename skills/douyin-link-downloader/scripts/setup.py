@@ -1,0 +1,49 @@
+"""Configure a project-local Python and Chromium runtime."""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import venv
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--venv", type=Path, default=Path(".douyin-venv"),
+                        help="Virtual environment directory, relative to the current project by default")
+    args = parser.parse_args()
+    if sys.version_info < (3, 11):
+        parser.error("Python 3.11 or later is required; Python 3.12 is tested.")
+
+    location = args.venv.resolve()
+    if location.exists() and not (location / "pyvenv.cfg").is_file():
+        if not location.is_dir() or any(location.iterdir()):
+            parser.error("--venv must be a virtual environment or an empty directory")
+    interpreter = location / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    requirements = Path(__file__).resolve().parents[1] / "requirements.txt"
+    browser_environment = dict(os.environ)
+    browser_environment.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(location / "playwright-browsers"))
+    try:
+        if not interpreter.is_file():
+            venv.EnvBuilder(with_pip=True).create(location)
+        subprocess.run(
+            [str(interpreter), "-m", "pip", "--disable-pip-version-check", "install",
+             "--no-input", "--no-cache-dir", "-r", str(requirements)],
+            check=True,
+        )
+        subprocess.run(
+            [str(interpreter), "-m", "playwright", "install", "--only-shell", "chromium"],
+            env=browser_environment,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        print("Runtime setup failed. See the dependency installation error above.", file=sys.stderr)
+        return 1
+
+    print(f"Python interpreter: {interpreter}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
