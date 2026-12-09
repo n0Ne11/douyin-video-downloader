@@ -21,7 +21,9 @@ description: Download public Douyin videos and photo posts from share links into
 
    PowerShell 中执行带引号的 Python 路径时，在命令前加调用运算符 `&`。
 
-3. 检查标准输出中每条 JSON 的 `status`，并确认 `file` 在输出目录内。`same_as` 指向同批次首个相同作品，`reused: true` 表示已校验并复用已有文件。报告成功路径及失败条目。视频的 `audio: false` 表示文件没有音轨。图文默认保存原图与可用的动态 MP4，用户只要静态图片时加 `--still-only`。
+3. 下载逐条进行，完成时会在标准错误流显示文件名。检查标准输出中按输入顺序给出的 JSON，用 `status` 和 `error_code` 报告结果，并确认 `file` 在输出目录内。`same_as` 指向同批次首个相同作品，`reused: true` 表示已校验并复用已有文件。图文默认保存原图与可用的动态 MP4，只要静态图片时加 `--still-only`。
+
+4. 用户要补失败或中断的条目时，使用相同的链接顺序、输出目录及 `--still-only` 选项，在原命令末尾加 `--retry-failed`。`retry_at` 是服务器限流等待结束的 Unix 秒时间戳。图文已校验的暂存文件可继续使用。只有用户确认旧文件的来源与作品匹配时才使用 `--adopt-existing`。
 
 下载器使用独立临时浏览器会话。保持无需登录和无需读取本地浏览器 Cookie 的运行方式。若当前宿主无法运行脚本、联网或启动 Chromium，说明缺少的能力，提供在本地终端执行的命令。若作品需要登录或验证，报告该条作品的访问结果。
 

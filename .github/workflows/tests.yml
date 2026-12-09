@@ -1,0 +1,47 @@
+name: Downloader tests
+
+on:
+  push:
+    branches:
+      - main
+      - 'release/**'
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            python: ./.douyin-ci/venv/bin/python
+          - runner: macos-latest
+            python: ./.douyin-ci/venv/bin/python
+          - runner: windows-latest
+            python: ./.douyin-ci/venv/Scripts/python.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Build and extract the Skill ZIP
+        run: |
+          python -B tools/build_skill_zip.py --output .douyin-ci/douyin-link-downloader-skill.zip
+          python -m zipfile -e .douyin-ci/douyin-link-downloader-skill.zip .douyin-ci/imported
+      - name: Install the packaged Python dependencies
+        run: python -B -X utf8 .douyin-ci/imported/douyin-link-downloader/scripts/setup.py --venv .douyin-ci/venv --no-browser
+      - name: Run regressions and start the extracted CLI
+        shell: bash
+        run: |
+          ${{ matrix.python }} -m pip check
+          ${{ matrix.python }} -B -X utf8 -m unittest discover -s tests -v
+          ${{ matrix.python }} -B -X utf8 .douyin-ci/imported/douyin-link-downloader/scripts/download.py --help

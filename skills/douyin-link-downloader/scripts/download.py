@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -12,11 +13,12 @@ import sys
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from functools import partial
 from http.client import HTTPException
 from pathlib import Path
-from time import monotonic
-from urllib.error import URLError
+from time import monotonic, time
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
@@ -24,7 +26,7 @@ from uuid import uuid4
 import av
 from PIL import Image
 
-from download_history import ArchiveKey, DownloadHistory
+from download_history import ArchiveKey, BatchItem, DownloadHistory, MissingBatchError
 
 
 SITE = "https://www.douyin.com"
@@ -48,15 +50,56 @@ Report = Callable[[str], None]
 
 
 class DownloadError(Exception):
-    pass
+    def __init__(self, message: str, code: str = "media_invalid", retry_at: int | None = None):
+        super().__init__(message)
+        self.code = code
+        self.retry_at = retry_at
+
+    def result(self) -> dict:
+        result = {"status": "failed", "error_code": self.code, "error": str(self)}
+        if self.retry_at is not None:
+            result["retry_at"] = self.retry_at
+        return result
 
 
-class MissingMediaError(DownloadError):
-    pass
+def retry_time(value: str | None) -> int | None:
+    if not value:
+        return None
+    try:
+        value = value.strip()
+        return int(time()) + int(value) if value.isdecimal() else int(parsedate_to_datetime(value).timestamp())
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
-CANDIDATE_ERRORS = (OSError, HTTPException, ValueError, av.error.FFmpegError,
-                    Image.DecompressionBombError, DownloadError)
+def status_error(status: int, retry_after: str | None) -> DownloadError:
+    if status == 429:
+        return DownloadError("抖音或媒体服务器返回限流，请稍后重试", "rate_limited", retry_time(retry_after))
+    if status in {401, 403}:
+        return DownloadError(f"作品或媒体请求被拒绝（HTTP {status}）", "access_denied")
+    if status in {404, 410}:
+        return DownloadError(f"作品或媒体地址不可用（HTTP {status}）", "unavailable")
+    if status in {408, 504}:
+        return DownloadError(f"页面或媒体请求超时（HTTP {status}）", "network_timeout")
+    return DownloadError(f"页面或媒体请求失败（HTTP {status}）", "network_error")
+
+
+@contextmanager
+def request_errors():
+    try:
+        yield
+    except HTTPError as error:
+        retry_after = error.headers.get("Retry-After") if error.headers else None
+        raise status_error(error.code, retry_after) from error
+    except (OSError, HTTPException) as error:
+        reason = error.reason if isinstance(error, URLError) else error
+        if isinstance(reason, TimeoutError):
+            raise DownloadError("页面或媒体请求超时", "network_timeout") from error
+        raise DownloadError("页面或媒体连接失败", "network_error") from error
+
+
+DECODE_ERRORS = (OSError, ValueError, av.error.FFmpegError, Image.DecompressionBombError)
+CANDIDATE_ERRORS = (*DECODE_ERRORS, DownloadError)
 
 
 @dataclass(frozen=True)
@@ -93,13 +136,13 @@ class AllowedRedirects(HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not allowed_url(newurl, media=self.media):
-            raise DownloadError("跳转目标超出了抖音作品或媒体域名范围")
+            raise DownloadError("跳转目标超出了抖音作品或媒体域名范围", "invalid_link")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def open_url(url: str, *, media: bool = False):
     if not allowed_url(url, media=media):
-        raise DownloadError("请求地址超出了抖音作品或媒体域名范围")
+        raise DownloadError("请求地址超出了抖音作品或媒体域名范围", "invalid_link")
     headers = {"User-Agent": MOBILE_AGENT, "Accept-Language": "zh-CN,zh;q=0.9"}
     if media:
         headers["Referer"] = SITE + "/"
@@ -119,10 +162,10 @@ def extract_links(text: str) -> list[str]:
 
 def parse_post(url: str) -> Post:
     if not allowed_url(url):
-        raise DownloadError("地址不是受支持的抖音作品页")
+        raise DownloadError("地址不是受支持的抖音作品页", "invalid_link")
     match = POST_PATH.fullmatch(urlsplit(url).path)
     if match is None:
-        raise DownloadError("分享链接未指向公开的视频或图文作品")
+        raise DownloadError("分享链接未指向公开的视频或图文作品", "invalid_link")
     kind, post_id = match.groups()
     return Post("note" if kind == "slides" else kind, post_id)
 
@@ -132,8 +175,8 @@ def resolve_link(url: str) -> Post:
     if address.hostname != "v.douyin.com":
         return parse_post(url)
     if not SHORT_PATH.fullmatch(address.path):
-        raise DownloadError("分享短链格式不正确")
-    with open_url("https://v.douyin.com" + address.path) as response:
+        raise DownloadError("分享短链格式不正确", "invalid_link")
+    with request_errors(), open_url("https://v.douyin.com" + address.path) as response:
         return parse_post(response.geturl())
 
 
@@ -143,18 +186,21 @@ def image_entries(detail: dict) -> list:
     return images if isinstance(images, list) else []
 
 
+def media_kind(detail: dict) -> str | None:
+    if image_entries(detail):
+        return "note"
+    video = detail.get("video")
+    return "video" if isinstance(video, dict) and video_urls(video) else None
+
+
 def find_detail(payload: object, post: Post) -> dict | None:
     pending = [payload]
     while pending:
         node = pending.pop()
         if isinstance(node, dict):
             post_id = node.get("aweme_id") or node.get("awemeId") or node.get("itemId") or node.get("item_id")
-            if str(post_id) == post.id:
-                video = node.get("video")
-                if post.kind == "video" and isinstance(video, dict) and video_urls(video):
-                    return node
-                if post.kind == "note" and image_entries(node):
-                    return node
+            if str(post_id) == post.id and media_kind(node):
+                return node
             pending.extend(node.values())
         elif isinstance(node, list):
             pending.extend(node)
@@ -174,12 +220,9 @@ def from_html(html: str, post: Post) -> dict | None:
 
 
 def fetch_share_data(post: Post) -> dict | None:
-    try:
-        with open_url(post.share_page) as response:
-            html = response.read().decode("utf-8", errors="replace")
-        return from_html(html, post)
-    except (URLError, OSError, HTTPException, DownloadError):
-        return None
+    with request_errors(), open_url(post.share_page) as response:
+        html = response.read().decode("utf-8", errors="replace")
+    return from_html(html, post)
 
 
 @asynccontextmanager
@@ -188,16 +231,16 @@ async def launch_browser():
         from playwright.async_api import Error as BrowserError
         from playwright.async_api import async_playwright
     except ImportError as error:
-        raise DownloadError("当前作品需要 Chromium，请先安装 Playwright 和 Chromium") from error
+        raise DownloadError("当前作品需要 Chromium，请先安装 Playwright 和 Chromium", "browser_unavailable") from error
     try:
         playwright = await async_playwright().start()
     except (BrowserError, OSError) as error:
-        raise DownloadError("当前作品需要 Chromium，但 Playwright 无法启动") from error
+        raise DownloadError("当前作品需要 Chromium，但 Playwright 无法启动", "browser_unavailable") from error
     try:
         try:
             browser = await playwright.chromium.launch(headless=True)
         except (BrowserError, OSError) as error:
-            raise DownloadError("当前作品需要 Chromium，但浏览器无法启动，请检查安装") from error
+            raise DownloadError("当前作品需要 Chromium，但浏览器无法启动，请检查安装", "browser_unavailable") from error
         try:
             yield browser
         finally:
@@ -218,18 +261,19 @@ class BrowserFallback:
     async def get(self):
         async with self.lock:
             if self.failure is not None:
-                raise DownloadError(self.failure)
+                raise DownloadError(*self.failure)
             if self.browser is None:
                 try:
                     self.browser = await self.cleanup.enter_async_context(launch_browser())
                 except DownloadError as error:
-                    self.failure = str(error)
+                    self.failure = (str(error), error.code)
                     raise
             return self.browser
 
 
 async def browser_data(browser, post: Post, route: str, *, mobile: bool = False) -> dict | None:
     from playwright.async_api import Error as BrowserError
+    from playwright.async_api import TimeoutError as BrowserTimeoutError
 
     agent = MOBILE_AGENT if mobile else (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -255,17 +299,48 @@ async def browser_data(browser, post: Post, route: str, *, mobile: bool = False)
                 return
 
         page.on("response", on_response)
-        await page.goto(route, wait_until="commit", timeout=15000)
+        response = await page.goto(route, wait_until="commit", timeout=15000)
+        if response is not None and response.status >= 400:
+            raise status_error(response.status, await response.header_value("retry-after"))
         try:
             return await asyncio.wait_for(found, timeout=16)
         except TimeoutError:
             return from_html(await page.content(), post)
-    except BrowserError:
-        return None
+    except BrowserTimeoutError as error:
+        raise DownloadError("浏览器加载作品页超时", "network_timeout") from error
+    except BrowserError as error:
+        raise DownloadError("浏览器无法读取作品页", "network_error") from error
     finally:
         if context is not None:
             with suppress(BrowserError):
                 await context.close()
+
+
+async def browser_note_data(browser, post: Post, *, include_video: bool) -> dict | None:
+    routes = [
+        browser_data(browser, post, post.page + "?previous_page=web_code_link"),
+        browser_data(browser, post, post.share_page, mobile=True),
+    ]
+    if include_video:
+        routes.append(browser_data(browser, post, f"{SITE}/video/{post.id}"))
+    tasks = [asyncio.create_task(route) for route in routes]
+    errors = []
+    try:
+        for task in asyncio.as_completed(tasks):
+            try:
+                if detail := await task:
+                    return detail
+            except DownloadError as error:
+                if error.code in {"rate_limited", "access_denied"}:
+                    raise
+                errors.append(error)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if len(errors) == len(routes):
+        raise errors[0]
+    return None
 
 
 async def post_data(fallback: BrowserFallback, post: Post, report: Report) -> dict:
@@ -273,25 +348,17 @@ async def post_data(fallback: BrowserFallback, post: Post, report: Report) -> di
         return detail
     report("公开分享页未返回媒体，正在尝试 Chromium")
     browser = await fallback.get()
-    if post.kind == "video":
-        if detail := await browser_data(browser, post, post.page):
-            return detail
+    if post.kind == "note":
+        detail = await browser_note_data(browser, post, include_video=True)
     else:
-        routes = [
-            browser_data(browser, post, post.page + "?previous_page=web_code_link"),
-            browser_data(browser, post, f"{SITE}/video/{post.id}"),
-            browser_data(browser, post, post.share_page, mobile=True),
-        ]
-        tasks = [asyncio.create_task(route) for route in routes]
-        try:
-            for task in asyncio.as_completed(tasks):
-                if detail := await task:
-                    return detail
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-    raise MissingMediaError("抖音页面没有返回这个作品的媒体信息，请确认作品仍可公开访问")
+        detail = await browser_data(browser, post, post.page)
+        if detail is None:
+            # Share redirects can label a photo post as /video/<id>.
+            note = Post("note", post.id)
+            detail = await browser_note_data(browser, note, include_video=False)
+    if detail:
+        return detail
+    raise DownloadError("抖音页面没有返回这个作品的媒体信息，请确认作品仍可公开访问", "media_not_found")
 
 
 def media_urls(*addresses) -> list[str]:
@@ -307,10 +374,16 @@ def media_urls(*addresses) -> list[str]:
 def stream_to(url: str, filename: Path, label: str, report: Report) -> None:
     actual = 0
     next_report = monotonic() + 1
-    with open_url(url, media=True) as response, filename.open("wb") as output:
+    with request_errors():
+        response = open_url(url, media=True)
+    with response, filename.open("wb") as output:
         size = response.headers.get("Content-Length", "")
         expected = int(size) if size.isdecimal() else None
-        while block := response.read(256 * 1024):
+        while True:
+            with request_errors():
+                block = response.read(256 * 1024)
+            if not block:
+                break
             output.write(block)
             actual += len(block)
             now = monotonic()
@@ -332,18 +405,39 @@ def inspect_video(path: Path) -> tuple[float, bool]:
         video = container.streams.video[0]
         streams = [video, *container.streams.audio[:1]]
         decoded = set()
+        first_video_time = None
         for packet in container.demux(*streams):
-            if packet.stream.type not in decoded and packet.decode():
+            if packet.stream.type in decoded:
+                continue
+            if frames := packet.decode():
                 decoded.add(packet.stream.type)
+                if packet.stream.type == "video":
+                    first_video_time = frames[0].time
             if len(decoded) == len(streams):
                 break
         if len(decoded) != len(streams):
             raise DownloadError("无法解码视频画面或现有音轨")
-        container.seek(int(max(0, duration - 2) * av.time_base))
-        if not any(frame.time is not None and frame.time >= max(0, duration - 4)
-                   for frame in container.decode(video)):
-            raise DownloadError("无法解码视频尾部")
+        check_video_end(container, video, duration, first_video_time)
         return duration, "audio" in decoded
+
+
+def check_video_end(container, video, duration: float, first_video_time: float | None) -> None:
+    time_base = video.time_base
+    video_length = float(video.duration * time_base) if video.duration and video.duration > 0 and time_base else duration
+    start = float(video.start_time * time_base) if video.start_time is not None and time_base else first_video_time or 0.0
+    seek_time = start + max(0.0, video_length - 2)
+    if time_base:
+        container.seek(math.floor(seek_time / time_base), stream=video)
+    else:
+        container.seek(math.floor(seek_time * av.time_base))
+    required_end = start + video_length - min(0.25, video_length * 0.1)
+    interval = 1 / float(video.average_rate) if video.average_rate else 0.0
+    for frame in container.decode(video):
+        if frame.time is not None:
+            length = float(frame.duration * frame.time_base) if frame.duration and frame.time_base else interval
+            if frame.time + max(length, 0.0) >= required_end:
+                return
+    raise DownloadError("无法解码接近视频末尾的画面")
 
 
 def nonnegative_number(value) -> float:
@@ -378,24 +472,43 @@ def video_info(path: Path, video: dict) -> dict:
     return {"seconds": round(duration, 2), "audio": has_audio}
 
 
+def checked_candidate(url: str, filename: Path, label: str, report: Report, verify):
+    stream_to(url, filename, label, report)
+    try:
+        return verify(filename)
+    except DECODE_ERRORS as error:
+        raise DownloadError(f"{label}未通过媒体校验") from error
+
+
+def candidate_failure(errors: list[DownloadError], label: str) -> DownloadError:
+    if errors:
+        error = next((item for item in errors if item.code == "media_invalid"), errors[0])
+        return DownloadError(f"{label}下载失败，{error}", error.code, error.retry_at)
+    return DownloadError(f"{label}没有可用的媒体地址", "media_not_found")
+
+
 def save_mp4(video: dict, stage: Path, label: str, report: Report) -> tuple[Path, dict]:
     candidate = stage / "video.part"
     silent = stage / f"silent-{uuid4().hex}.part"
     silent_info = None
+    errors = []
     for url in video_urls(video):
         try:
-            stream_to(url, candidate, label, report)
-            info = video_info(candidate, video)
+            info = checked_candidate(url, candidate, label, report, partial(video_info, video=video))
             if info["audio"]:
                 return candidate, info
             if silent_info is None:
                 candidate.rename(silent)
                 silent_info = info
-        except CANDIDATE_ERRORS:
-            continue
+        except DownloadError as error:
+            if error.code == "rate_limited":
+                if silent_info is not None:
+                    return silent, silent_info
+                raise
+            errors.append(error)
     if silent_info is not None:
         return silent, silent_info
-    raise DownloadError("可用播放地址未返回通过校验的完整 MP4")
+    raise candidate_failure(errors, label)
 
 
 @dataclass(frozen=True)
@@ -408,15 +521,15 @@ def album_slides(detail: dict, *, still_only: bool) -> list[AlbumSlide]:
     slides = []
     for number, entry in enumerate(image_entries(detail), start=1):
         if not isinstance(entry, dict):
-            raise DownloadError(f"图文第 {number} 项缺少媒体信息")
+            raise DownloadError(f"图文第 {number} 项缺少媒体信息", "media_not_found")
         still = media_urls(entry.get("origin_image"), entry, entry.get("download_url_list"))
         video = entry.get("video")
         motion = video if not still_only and isinstance(video, dict) and video_urls(video) else None
         if not still and not motion:
-            raise DownloadError(f"图文第 {number} 项缺少可下载的{'静态图片' if still_only else '媒体'}")
+            raise DownloadError(f"图文第 {number} 项缺少可下载的{'静态图片' if still_only else '媒体'}", "media_not_found")
         slides.append(AlbumSlide(still, motion))
     if not slides:
-        raise DownloadError("图文没有可下载的媒体")
+        raise DownloadError("图文没有可下载的媒体", "media_not_found")
     return slides
 
 
@@ -430,13 +543,15 @@ def image_extension(path: Path) -> str:
 
 
 def save_still(urls: list[str], candidate: Path, label: str, report: Report) -> str:
+    errors = []
     for url in urls:
         try:
-            stream_to(url, candidate, label, report)
-            return image_extension(candidate)
-        except CANDIDATE_ERRORS:
-            continue
-    raise DownloadError(f"{label}未通过下载校验")
+            return checked_candidate(url, candidate, label, report, image_extension)
+        except DownloadError as error:
+            if error.code == "rate_limited":
+                raise DownloadError(f"{label}下载失败，{error}", error.code, error.retry_at) from error
+            errors.append(error)
+    raise candidate_failure(errors, label)
 
 
 def album_info(slides: list[AlbumSlide]) -> dict:
@@ -444,21 +559,38 @@ def album_info(slides: list[AlbumSlide]) -> dict:
             "motion": sum(slide.motion is not None for slide in slides), "slides": len(slides)}
 
 
-def save_album(slides: list[AlbumSlide], stage: Path, report: Report) -> tuple[Path, dict]:
+def media_source_id(urls: list[str]) -> str:
+    paths = {urlsplit(url)._replace(query="", fragment="").geturl() for url in urls}
+    return hashlib.sha256(json.dumps(sorted(paths)).encode("utf-8")).hexdigest()
+
+
+def save_album(slides: list[AlbumSlide], stage: Path, report: Report,
+               history: DownloadHistory, key: ArchiveKey) -> tuple[Path, dict]:
     pictures = stage / "pictures"
     pictures.mkdir()
     for number, slide in enumerate(slides, 1):
         stem = f"{number:02d}"
         if slide.still:
-            candidate = stage / "image.part"
-            extension = save_still(slide.still, candidate, f"图文第 {number} 项图片", report)
-            candidate.rename(pictures / f"{stem}.{extension}")
+            slot = f"{stem}-still"
+            source_id = media_source_id(slide.still)
+            label = f"图文第 {number} 项图片"
+            if history.restore_part(key, slot, source_id, pictures):
+                report(f"已复用{label}")
+            else:
+                candidate = stage / "image.part"
+                extension = save_still(slide.still, candidate, label, report)
+                media = candidate.rename(pictures / f"{stem}.{extension}")
+                history.remember_part(key, slot, source_id, media)
         if slide.motion is not None:
-            try:
-                video, _ = save_mp4(slide.motion, stage, f"图文第 {number} 项动态片段", report)
-            except DownloadError as error:
-                raise DownloadError(f"图文第 {number} 项动态片段未通过下载校验") from error
-            video.rename(pictures / f"{stem}.mp4")
+            slot = f"{stem}-motion"
+            source_id = media_source_id(video_urls(slide.motion))
+            label = f"图文第 {number} 项动态片段"
+            if history.restore_part(key, slot, source_id, pictures):
+                report(f"已复用{label}")
+            else:
+                video, _ = save_mp4(slide.motion, stage, label, report)
+                media = video.rename(pictures / f"{stem}.mp4")
+                history.remember_part(key, slot, source_id, media)
     return pictures, album_info(slides)
 
 
@@ -521,12 +653,14 @@ def legacy_album(history: DownloadHistory, key: ArchiveKey, slides: list[AlbumSl
     return None
 
 
-def publish_files(detail: dict, key: ArchiveKey, number: int, history: DownloadHistory, report: Report) -> dict:
+def publish_files(detail: dict, key: ArchiveKey, number: int, history: DownloadHistory, report: Report,
+                  *, adopt_existing: bool) -> dict:
     kind, post_id, mode = key
     if kind == "note":
         slides = album_slides(detail, still_only=mode == "still")
-        if existing := legacy_album(history, key, slides):
-            return existing
+        if adopt_existing:
+            if existing := legacy_album(history, key, slides):
+                return existing
     caption = str(detail.get("desc") or detail.get("title") or "").split("#", 1)[0]
     title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", caption)
     title = re.sub(r"\s+", " ", title).strip(" .")[:56].rstrip(" .") or "抖音作品"
@@ -537,7 +671,7 @@ def publish_files(detail: dict, key: ArchiveKey, number: int, history: DownloadH
             artifact, info = save_mp4(detail["video"], directory, "视频", report)
             name += ".mp4"
         else:
-            artifact, info = save_album(slides, directory, report)
+            artifact, info = save_album(slides, directory, report, history, key)
         return history.record(key, artifact, info, name=name)
 
 
@@ -546,70 +680,104 @@ def progress(number: int, message: str) -> None:
     sys.stderr.flush()
 
 
-async def run_batch(links: list[str], output: Path, *, still_only: bool = False) -> list[dict]:
-    slots = asyncio.Semaphore(3)
+def batch_rows(items: list[BatchItem]) -> list[dict]:
+    first = {}
+    results = []
+    for number, item in enumerate(items, 1):
+        result = {"input": number, **item.result}
+        if item.post is not None:
+            original = first.setdefault(item.post[1], number)
+            if original != number:
+                result["same_as"] = original
+        results.append(result)
+    return results
 
-    async def resolve(number, url):
-        async with slots:
-            progress(number, "正在解析作品链接")
-            try:
-                return await asyncio.to_thread(resolve_link, url)
-            except (OSError, HTTPException, DownloadError):
-                progress(number, "分享链接解析失败")
-                return {"input": number, "status": "failed", "error": "分享链接解析失败"}
 
-    entries = await asyncio.gather(*(resolve(n, url) for n, url in enumerate(links, 1)))
-    if all(isinstance(entry, dict) for entry in entries):
-        return entries
-
+async def run_batch(links: list[str], output: Path, *, still_only: bool = False,
+                    retry_failed: bool = False, adopt_existing: bool = False) -> list[dict]:
+    if not links:
+        return []
     history = await asyncio.to_thread(DownloadHistory, output)
+    attempt, previous = await asyncio.to_thread(history.begin_batch, links, still_only=still_only, retry=retry_failed)
+    resolve_slots = asyncio.Semaphore(3)
+    download_slots = asyncio.Semaphore(3)
+    scheduled = {}
+    resolutions = {}
+    link_numbers = {}
+    for number, url in enumerate(links, 1):
+        link_numbers.setdefault(url, number)
+
+    def archive_key(kind: str, post_id: str) -> ArchiveKey:
+        return kind, post_id, "still" if still_only and kind == "note" else "original"
+
+    async def resolve(number: int, url: str) -> Post:
+        async with resolve_slots:
+            progress(number, "正在解析作品链接")
+            return await asyncio.to_thread(resolve_link, url)
+
     async with AsyncExitStack() as cleanup:
         fallback = BrowserFallback(cleanup)
 
-        async def download(number, post):
-            async with slots:
+        async def download(number: int, post: Post) -> dict:
+            async with download_slots:
                 report = partial(progress, number)
-                mode = "still" if still_only and post.kind == "note" else "original"
-                key = (post.kind, post.id, mode)
-                try:
-                    result = await asyncio.to_thread(history.lookup, key)
-                    if result is None and post.kind == "video":
-                        result = await asyncio.to_thread(legacy_video, history, key)
-                    if result is None:
-                        try:
-                            detail = await post_data(fallback, post, report)
-                        except MissingMediaError:
-                            detail = await post_data(fallback, post, report)
-                        result = await asyncio.to_thread(publish_files, detail, key, number, history, report)
-                    report("已校验并复用已有文件" if result.get("reused") else "已完成")
-                    return {"input": number, "status": "ok", **result}
-                except DownloadError as error:
-                    message = str(error)
-                except sqlite3.Error:
-                    message = "无法读取或保存输出目录中的下载记录"
-                except (OSError, ValueError):
-                    message = "无法读取媒体或写入输出目录"
-                report(message)
-                return {"input": number, "status": "failed", "error": message}
+                key = archive_key(post.kind, post.id)
+                result = await asyncio.to_thread(history.lookup, key)
+                if result is None:
+                    other = "note" if post.kind == "video" else "video"
+                    result = await asyncio.to_thread(history.lookup, archive_key(other, post.id))
+                if result is None and adopt_existing and post.kind == "video":
+                    result = await asyncio.to_thread(legacy_video, history, key)
+                if result is None:
+                    detail = await post_data(fallback, post, report)
+                    kind = media_kind(detail) or post.kind
+                    key = archive_key(kind, post.id)
+                    result = await asyncio.to_thread(publish_files, detail, key, number, history, report,
+                                                     adopt_existing=adopt_existing)
+                return {"status": "ok", **result}
 
-        scheduled = {}
+        async def process(number: int, url: str) -> BatchItem:
+            saved = previous.get(number)
+            post = Post(*saved.post) if saved and saved.post is not None else None
+            if saved and saved.result.get("error_code") == "rate_limited" and saved.result.get("retry_at", 0) > time():
+                progress(number, "仍在服务器要求的等待时间内")
+                return saved
+            try:
+                if post is None:
+                    if url not in resolutions:
+                        resolutions[url] = asyncio.create_task(resolve(link_numbers[url], url))
+                    post = await asyncio.shield(resolutions[url])
+                if post.id not in scheduled:
+                    scheduled[post.id] = asyncio.create_task(download(link_numbers[url], post))
+                result = await asyncio.shield(scheduled[post.id])
+                post = Post(result["kind"], post.id)
+            except DownloadError as error:
+                result = error.result()
+            except sqlite3.Error:
+                result = DownloadError("无法读取或保存输出目录中的下载记录", "history_error").result()
+            except (OSError, ValueError):
+                result = DownloadError("无法读取媒体或写入输出目录", "output_error").result()
+            identity = (post.kind, post.id) if post else None
+            item = BatchItem(identity, result)
+            try:
+                await asyncio.to_thread(history.save_batch_item, attempt, number, item)
+            except (OSError, sqlite3.Error):
+                item = BatchItem(identity, DownloadError("无法保存本条运行结果", "history_error").result())
+            if item.result["status"] == "ok":
+                action = "已校验并复用已有文件" if item.result.get("reused") else "已完成"
+                progress(number, f"{action} {item.result['file']}")
+            else:
+                progress(number, item.result["error"])
+            return item
+
+        items = [asyncio.create_task(process(number, url)) for number, url in enumerate(links, 1)]
         try:
-            for number, entry in enumerate(entries, 1):
-                if isinstance(entry, Post) and entry not in scheduled:
-                    scheduled[entry] = asyncio.create_task(download(number, entry))
-            results = []
-            for number, entry in enumerate(entries, 1):
-                if isinstance(entry, dict):
-                    results.append(entry)
-                    continue
-                result = await scheduled[entry]
-                if number != result["input"]:
-                    progress(number, f"与第 {result['input']} 条为同一作品")
-                    result = {**result, "input": number, "same_as": result["input"]}
-                results.append(result)
-            return results
+            return batch_rows(await asyncio.gather(*items))
         finally:
-            await asyncio.gather(*scheduled.values(), return_exceptions=True)
+            tasks = [*items, *scheduled.values(), *resolutions.values()]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def main() -> int:
@@ -618,6 +786,8 @@ def main() -> int:
     parser.add_argument("--input", type=Path, help="UTF-8 分享文案文件。省略时可从标准输入读取")
     parser.add_argument("--output", type=Path, default=Path("downloads"), help="输出目录")
     parser.add_argument("--still-only", action="store_true", help="图文只保存可用的静态图片")
+    parser.add_argument("--retry-failed", action="store_true", help="用相同链接和输出选项续跑上一批失败或中断的条目")
+    parser.add_argument("--adopt-existing", action="store_true", help="已核对旧文件的来源后，允许采纳符合旧版命名的文件")
     args = parser.parse_args()
     if args.shares and args.input:
         parser.error("请在位置参数和 --input 中选择一种输入方式")
@@ -632,7 +802,14 @@ def main() -> int:
         local_browsers = Path(sys.prefix) / "playwright-browsers"
         if local_browsers.is_dir():
             os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(local_browsers))
-        results = asyncio.run(run_batch(links, output, still_only=args.still_only))
+        results = asyncio.run(run_batch(links, output, still_only=args.still_only,
+                                       retry_failed=args.retry_failed, adopt_existing=args.adopt_existing))
+    except MissingBatchError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("已停止。可以用相同输入加 --retry-failed 继续", file=sys.stderr)
+        return 130
     except sqlite3.Error:
         print("无法初始化输出目录中的下载记录", file=sys.stderr)
         return 1

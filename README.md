@@ -1,6 +1,6 @@
 # Douyin Link Downloader
 
-跨客户端的 [Agent Skills](https://agentskills.io/specification)。从完整分享文案或链接批量下载公开抖音视频和图文，保存原图及可下载的动态片段。同一目录再次运行时，可以校验并复用已有文件。所有入口共用 [一份 Skill](skills/douyin-link-downloader/SKILL.md)。
+跨客户端的 [Agent Skills](https://agentskills.io/specification)。从完整分享文案批量下载公开抖音视频和图文，保存原图及可下载的动态片段。每条链接解析后即可开始下载，中断或部分失败后可以续跑。所有入口共用 [一份 Skill](skills/douyin-link-downloader/SKILL.md)。
 
 ## 在本地 Agent 中安装
 
@@ -60,15 +60,15 @@ python3.12 skills/douyin-link-downloader/scripts/setup.py
 
 ## 下载结果与续跑
 
-- 进度写入标准错误流，标准输出按输入顺序给出逐条 JSON。`same_as` 指向同批次首次出现的同一作品，`reused: true` 表示已校验并复用了文件。部分作品失败时，脚本仍返回所有条目的结果。
-- 视频抽查开头和接近结尾的画面，并校验存在的音轨。脚本优先尝试带声音的候选，合规的无声 MP4 会返回 `audio: false`。
-- 图文按原顺序保存，每张原图与它的动态 MP4 共用编号。`images`、`motion`、`slides` 分别记录图片数、动态片段数和图文页数。只需要静态图片时，用 `download.py --still-only`。
-- 下载记录保存在输出目录的 `.douyin-history.sqlite3`。重跑时会核对记录中的文件内容。旧版命名的视频也会重新解码以供复用，旧图文需要核对当前作品的媒体列表。损坏或同名的已有文件会保留，新文件换名保存。分享短链需要先联网解析作品 ID。
+- **逐条下载。** 把多条分享文案放进同一份 `share.txt`，用 `--output "eng"` 之类的目录名归档。一条链接解析成功后即可开始下载，完成时会在标准错误流显示文件名，并立即写入运行记录。标准输出按输入顺序给出 JSON，`same_as` 指向同批次首次出现的同一作品。
+- **只补失败和中断的条目。** 保留相同的链接及顺序、输出目录和 `--still-only` 选项，在原命令末尾加 `--retry-failed`。已完成条目会校验并复用，丢失或受损的文件会重新下载。已解析过的结果可直接使用记录里的作品 ID。收到限流和 `Retry-After` 时，`retry_at` 表示可再次尝试的 Unix 秒时间戳。`error_code` 可区分限流、超时、无可用媒体和媒体校验失败等情况。
+- **图文按媒体文件续跑。** 每张原图和对应的动态 MP4 共用编号。已通过校验的文件会暂存在输出目录内的 `.douyin-parts` 中，恢复时逐项核对，全部齐备后再交付整个图文目录。`images`、`motion`、`slides` 分别表示图片数、动态片段数和图文页数。
+- **文件核验。** 视频校验开头、音轨及接近实际末尾的画面，支持通过校验的无声 MP4。已有记录的文件按 SHA-256 校验。已经自行核对来源的旧文件，可用 `--adopt-existing` 采纳，结果标为 `origin: "adopted"`。损坏或同名的已有文件会保留，新文件换名保存。
 
-安装依赖后，可以在仓库根目录用同一个 Python 执行 `python -B -X utf8 -m unittest discover -s tests -v`。回归测试使用本地生成的媒体样本。
+安装依赖后，可以在仓库根目录用同一个 Python 执行 `python -B -X utf8 -m unittest discover -s tests -v`。GitHub Actions 在 Windows、macOS 和 Linux 上验证安装、回归测试与 ZIP 解压后的命令。本地媒体样本由测试生成。
 
 ## 隐私与发布
 
-需要浏览器时，下载器新建临时 Chromium 会话。网站给该会话设置的 Cookie 随会话关闭而丢弃。下载器无需抖音帐号或本地浏览器登录资料。下载记录只存作品 ID、输出文件名、媒体信息和文件校验值。运行环境、下载记录、默认下载目录和常用分享文案文件已列入 `.gitignore`。
+需要浏览器时，下载器新建临时 Chromium 会话。网站给该会话设置的 Cookie 随会话关闭而丢弃。输出目录内的 `.douyin-history.sqlite3` 保存批次指纹、条目状态、作品 ID、文件名、媒体信息和文件校验值。运行环境、下载记录、图文暂存、默认下载目录和常用分享文案文件已列入 `.gitignore`。
 
 发布时，把这个仓库的源码提交到 GitHub。署名和授权许可由发布者选择。公开提交可使用你愿意展示的作者名，以及 GitHub 提供的 `noreply` 邮箱。[GitHub 提交邮箱说明](https://docs.github.com/en/account-and-profile/how-tos/email-preferences/setting-your-commit-email-address)
