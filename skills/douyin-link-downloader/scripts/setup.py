@@ -1,4 +1,4 @@
-"""Configure a project-local Python and Chromium runtime."""
+"""Configure a project-local runtime for Douyin and Bilibili downloads."""
 
 import argparse
 import os
@@ -14,6 +14,7 @@ def main():
                         help="Virtual environment directory, relative to the current project by default")
     parser.add_argument("--no-browser", action="store_true",
                         help="Install the Python dependencies without downloading Chromium")
+    parser.add_argument("--bilibili", action="store_true", help="Also install the Bilibili MP4 download tools")
     args = parser.parse_args()
     if sys.version_info < (3, 11):
         parser.error("Python 3.11 or later is required; Python 3.12 is tested.")
@@ -23,7 +24,10 @@ def main():
         if not location.is_dir() or any(location.iterdir()):
             parser.error("--venv must be a virtual environment or an empty directory")
     interpreter = location / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    requirements = Path(__file__).resolve().parents[1] / "requirements.txt"
+    skill = Path(__file__).resolve().parents[1]
+    requirements = ["-r", str(skill / "requirements.txt")]
+    if args.bilibili:
+        requirements.extend(["-r", str(skill / "requirements-bilibili.txt")])
     browser_environment = dict(os.environ)
     browser_environment.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(location / "playwright-browsers"))
     try:
@@ -32,7 +36,7 @@ def main():
         subprocess.run(
             [str(interpreter), "-m", "pip", "--disable-pip-version-check", "install",
              "--no-input", "--no-cache-dir", "--require-hashes", "--only-binary=:all:",
-             "-r", str(requirements)],
+             *requirements],
             check=True,
         )
         if not args.no_browser:

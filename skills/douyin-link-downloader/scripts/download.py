@@ -26,6 +26,8 @@ from uuid import uuid4
 import av
 from PIL import Image
 
+import bilibili
+from download_errors import DownloadError
 from download_history import ArchiveKey, BatchItem, DownloadHistory, MissingBatchError
 
 
@@ -36,7 +38,7 @@ PAGE_HOSTS = {"douyin.com", "www.douyin.com", "v.douyin.com", "m.douyin.com",
 MEDIA_DOMAINS = {"douyin.com", "iesdouyin.com", "douyinvod.com", "douyinpic.com",
                  "byteimg.com", "byteicdn.com", "bytecdn.cn", "amemv.com",
                  "snssdk.com", "365yg.com"}
-LINK = re.compile(r"https://[a-z0-9.-]+/[a-z0-9/_.~%-]+", re.I)
+LINK = re.compile(r"(https://[a-z0-9.-]+/[a-z0-9/_.~%-]+)(\?[a-z0-9/_.~%=&+@:-]*)?", re.I)
 POST_PATH = re.compile(r"/(?:share/)?(video|note|slides)/([0-9]+)/?")
 SHORT_PATH = re.compile(r"/[a-zA-Z0-9_-]+/?")
 ROUTER_DATA = re.compile(r"window\._ROUTER_DATA\s*=\s*")
@@ -47,19 +49,6 @@ MOBILE_AGENT = (
 IMAGE_EXTENSION = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "AVIF": "avif",
                    "GIF": "gif"}
 Report = Callable[[str], None]
-
-
-class DownloadError(Exception):
-    def __init__(self, message: str, code: str = "media_invalid", retry_at: int | None = None):
-        super().__init__(message)
-        self.code = code
-        self.retry_at = retry_at
-
-    def result(self) -> dict:
-        result = {"status": "failed", "error_code": self.code, "error": str(self)}
-        if self.retry_at is not None:
-            result["retry_at"] = self.retry_at
-        return result
 
 
 def retry_time(value: str | None) -> int | None:
@@ -74,7 +63,7 @@ def retry_time(value: str | None) -> int | None:
 
 def status_error(status: int, retry_after: str | None) -> DownloadError:
     if status == 429:
-        return DownloadError("抖音或媒体服务器返回限流，请稍后重试", "rate_limited", retry_time(retry_after))
+        return DownloadError("作品页或媒体服务器返回限流，请稍后重试", "rate_limited", retry_time(retry_after))
     if status in {401, 403}:
         return DownloadError(f"作品或媒体请求被拒绝（HTTP {status}）", "access_denied")
     if status in {404, 410}:
@@ -131,32 +120,40 @@ def allowed_url(url: str, *, media: bool = False) -> bool:
 
 
 class AllowedRedirects(HTTPRedirectHandler):
-    def __init__(self, *, media: bool):
-        self.media = media
+    def __init__(self, allow: Callable[[str], bool]):
+        self.allow = allow
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not allowed_url(newurl, media=self.media):
-            raise DownloadError("跳转目标超出了抖音作品或媒体域名范围", "invalid_link")
+        if not self.allow(newurl):
+            raise DownloadError("跳转目标超出了作品或媒体域名范围", "invalid_link")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def open_url(url: str, *, media: bool = False):
-    if not allowed_url(url, media=media):
-        raise DownloadError("请求地址超出了抖音作品或媒体域名范围", "invalid_link")
+    allow = partial(allowed_url, media=media)
+    if not media:
+        if bilibili.allowed_url(url):
+            allow = bilibili.allowed_url
+        elif bilibili.allowed_url(url, api=True):
+            allow = partial(bilibili.allowed_url, api=True)
+    if not allow(url):
+        raise DownloadError("请求地址超出了作品或媒体域名范围", "invalid_link")
     headers = {"User-Agent": MOBILE_AGENT, "Accept-Language": "zh-CN,zh;q=0.9"}
     if media:
         headers["Referer"] = SITE + "/"
-    opener = build_opener(AllowedRedirects(media=media))
+    opener = build_opener(AllowedRedirects(allow))
     return opener.open(Request(url, headers=headers), timeout=25)
 
 
 def extract_links(text: str) -> list[str]:
-    text = re.sub(r"\\(?=[:/_.-])", "", text)
+    text = re.sub(r"\\(?=[:/_.?&=-])", "", text)
     links = []
     for match in LINK.finditer(text):
-        url = match.group().rstrip(".")
+        url = match[1].rstrip(".")
         if allowed_url(url):
             links.append(url)
+        elif bilibili.allowed_url(url):
+            links.append(bilibili.clean_link(url + (match[2] or "").rstrip(".")))
     return links
 
 
@@ -171,6 +168,10 @@ def parse_post(url: str) -> Post:
 
 
 def resolve_link(url: str) -> Post:
+    if bilibili.allowed_url(url):
+        with request_errors():
+            video = bilibili.resolve(url, open_url)
+        return Post("bilibili", video.key)
     address = urlsplit(url)
     if address.hostname != "v.douyin.com":
         return parse_post(url)
@@ -653,6 +654,12 @@ def legacy_album(history: DownloadHistory, key: ArchiveKey, slides: list[AlbumSl
     return None
 
 
+def output_name(caption: str, number: int, post_id: str, default: str) -> str:
+    title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", caption)
+    title = re.sub(r"\s+", " ", title).strip(" .")[:56].rstrip(" .") or default
+    return f"{number:02d} - {title} [{post_id}]"
+
+
 def publish_files(detail: dict, key: ArchiveKey, number: int, history: DownloadHistory, report: Report,
                   *, adopt_existing: bool) -> dict:
     kind, post_id, mode = key
@@ -662,9 +669,7 @@ def publish_files(detail: dict, key: ArchiveKey, number: int, history: DownloadH
             if existing := legacy_album(history, key, slides):
                 return existing
     caption = str(detail.get("desc") or detail.get("title") or "").split("#", 1)[0]
-    title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", caption)
-    title = re.sub(r"\s+", " ", title).strip(" .")[:56].rstrip(" .") or "抖音作品"
-    name = f"{number:02d} - {title} [{post_id}]"
+    name = output_name(caption, number, post_id, "抖音作品")
     report("正在下载并校验媒体")
     with staging_directory(history.output) as directory:
         if kind == "video":
@@ -673,6 +678,34 @@ def publish_files(detail: dict, key: ArchiveKey, number: int, history: DownloadH
         else:
             artifact, info = save_album(slides, directory, report, history, key)
         return history.record(key, artifact, info, name=name)
+
+
+def record_bilibili(media: Path, metadata: dict, video: bilibili.Video, number: int,
+                    history: DownloadHistory, key: ArchiveKey) -> dict:
+    audio_codec = metadata.get("acodec")
+    expected = {"duration": nonnegative_number(metadata.get("duration")) * 1000,
+                "has_audio": isinstance(audio_codec, str) and audio_codec.lower() not in {"", "na", "none"}}
+    try:
+        info = video_info(media, expected)
+    except DECODE_ERRORS as error:
+        raise DownloadError("B 站 MP4 未通过媒体校验") from error
+    info.update(platform="bilibili", video_id=video.bvid, part=video.part)
+    name = output_name(str(metadata.get("title") or ""), number, video.key, "B 站视频") + ".mp4"
+    return history.record(key, media, info, name=name)
+
+
+async def publish_bilibili(key: ArchiveKey, number: int, history: DownloadHistory, report: Report) -> dict:
+    video = bilibili.Video.from_key(key[1])
+    report(f"正在下载 B 站视频 P{video.part}")
+    with staging_directory(history.output) as directory:
+        media, metadata = await bilibili.download(video, directory)
+        report("正在校验 B 站视频")
+        verification = asyncio.create_task(asyncio.to_thread(record_bilibili, media, metadata, video, number, history, key))
+        try:
+            return await asyncio.shield(verification)
+        except asyncio.CancelledError:
+            await asyncio.gather(verification, return_exceptions=True)
+            raise
 
 
 def progress(number: int, message: str) -> None:
@@ -708,7 +741,8 @@ async def run_batch(links: list[str], output: Path, *, still_only: bool = False,
         link_numbers.setdefault(url, number)
 
     def archive_key(kind: str, post_id: str) -> ArchiveKey:
-        return kind, post_id, "still" if still_only and kind == "note" else "original"
+        return ("video" if kind == "bilibili" else kind, post_id,
+                "still" if still_only and kind == "note" else "original")
 
     async def resolve(number: int, url: str) -> Post:
         async with resolve_slots:
@@ -723,6 +757,10 @@ async def run_batch(links: list[str], output: Path, *, still_only: bool = False,
                 report = partial(progress, number)
                 key = archive_key(post.kind, post.id)
                 result = await asyncio.to_thread(history.lookup, key)
+                if post.kind == "bilibili":
+                    if result is None:
+                        result = await publish_bilibili(key, number, history, report)
+                    return {"status": "ok", **result}
                 if result is None:
                     other = "note" if post.kind == "video" else "video"
                     result = await asyncio.to_thread(history.lookup, archive_key(other, post.id))
@@ -750,13 +788,16 @@ async def run_batch(links: list[str], output: Path, *, still_only: bool = False,
                 if post.id not in scheduled:
                     scheduled[post.id] = asyncio.create_task(download(link_numbers[url], post))
                 result = await asyncio.shield(scheduled[post.id])
-                post = Post(result["kind"], post.id)
+                if post.kind != "bilibili":
+                    post = Post(result["kind"], post.id)
             except DownloadError as error:
                 result = error.result()
             except sqlite3.Error:
                 result = DownloadError("无法读取或保存输出目录中的下载记录", "history_error").result()
             except (OSError, ValueError):
                 result = DownloadError("无法读取媒体或写入输出目录", "output_error").result()
+            if result["status"] == "failed" and bilibili.allowed_url(url):
+                result["platform"] = "bilibili"
             identity = (post.kind, post.id) if post else None
             item = BatchItem(identity, result)
             try:
@@ -781,7 +822,7 @@ async def run_batch(links: list[str], output: Path, *, still_only: bool = False,
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="下载公开的抖音视频和图文。")
+    parser = argparse.ArgumentParser(description="下载公开的抖音视频、图文及 B 站视频。")
     parser.add_argument("shares", nargs="*", help="分享文案或作品链接")
     parser.add_argument("--input", type=Path, help="UTF-8 分享文案文件。省略时可从标准输入读取")
     parser.add_argument("--output", type=Path, default=Path("downloads"), help="输出目录")
@@ -796,7 +837,7 @@ def main() -> int:
                 "\n".join(args.shares) if args.shares else sys.stdin.read())
         links = extract_links(text)
         if not links:
-            parser.error("没有找到抖音 HTTPS 分享链接")
+            parser.error("没有找到抖音或 B 站的 HTTPS 分享链接")
         output = args.output.resolve()
         output.mkdir(parents=True, exist_ok=True)
         local_browsers = Path(sys.prefix) / "playwright-browsers"

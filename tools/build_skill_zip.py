@@ -10,7 +10,10 @@ SKILL_NAME = "douyin-link-downloader"
 SKILL_FILES = (
     "SKILL.md",
     "requirements.txt",
+    "requirements-bilibili.txt",
+    "scripts/bilibili.py",
     "scripts/download.py",
+    "scripts/download_errors.py",
     "scripts/download_history.py",
     "scripts/setup.py",
 )
@@ -32,7 +35,7 @@ def build_skill_zip(files: dict[str, bytes]) -> bytes:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build the importable Douyin Link Downloader Skill ZIP")
+    parser = argparse.ArgumentParser(description="Build the importable Douyin and Bilibili downloader Skill ZIP")
     parser.add_argument("--output", type=Path, required=True, help="Location for the ZIP file")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1] / "skills" / SKILL_NAME

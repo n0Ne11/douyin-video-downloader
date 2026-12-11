@@ -1,5 +1,5 @@
 {
   "name": "douyin-link-downloader",
-  "description": "Download public Douyin videos and photo posts from share links.",
-  "version": "1.3.0"
+  "description": "Download public Douyin videos and photo posts and public Bilibili videos from share links.",
+  "version": "1.4.0"
 }

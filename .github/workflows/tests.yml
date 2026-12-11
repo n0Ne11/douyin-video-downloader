@@ -38,7 +38,17 @@ jobs:
           python -B tools/build_skill_zip.py --output .douyin-ci/douyin-link-downloader-skill.zip
           python -m zipfile -e .douyin-ci/douyin-link-downloader-skill.zip .douyin-ci/imported
       - name: Install the packaged Python dependencies
-        run: python -B -X utf8 .douyin-ci/imported/douyin-link-downloader/scripts/setup.py --venv .douyin-ci/venv --no-browser
+        run: python -B -X utf8 .douyin-ci/imported/douyin-link-downloader/scripts/setup.py --venv .douyin-ci/venv --no-browser --bilibili
+      - name: Start the packaged Bilibili tools
+        shell: bash
+        run: |
+          ${{ matrix.python }} -I -m yt_dlp --ignore-config --no-plugin-dirs --version
+          ${{ matrix.python }} -I - <<'PY'
+          import subprocess
+          from imageio_ffmpeg import get_ffmpeg_exe
+
+          subprocess.run([get_ffmpeg_exe(), "-version"], check=True)
+          PY
       - name: Run regressions and start the extracted CLI
         shell: bash
         run: |
