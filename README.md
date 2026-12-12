@@ -1,16 +1,18 @@
-# 抖音与 B 站下载器
+# 抖音与 B 站下载器 · Douyin & Bilibili Downloader
 
-跨客户端的 [Agent Skills](https://agentskills.io/specification)。可以把公开抖音视频、图文和 B 站普通视频的分享文案混在同一批下载。每条链接解析后即可开始下载，中断或部分失败后可以续跑。所有入口共用 [一份 Skill](skills/douyin-link-downloader/SKILL.md)。
+把抖音视频、图文和 B 站普通视频的公开分享链接放在一起，按输入顺序保存到本地。支持续接编号、失败重试和 B 站音视频分轨续传。可作为 [Agent Skill](https://agentskills.io/specification) 安装，也可以直接在命令行运行。
 
 ## 在本地 Agent 中安装
+
+仓库现名为 `douyin-bilibili-downloader`。[Skill](skills/douyin-link-downloader/SKILL.md) 沿用安装标识 `douyin-link-downloader`，已安装的用户无需因仓库改名而重装。
 
 Claude Code、Codex、Cursor、Gemini CLI、GitHub Copilot、OpenCode、Windsurf、Cline、Qwen Code、Kimi Code CLI、Trae、Antigravity 等客户端，可用 Skills CLI 安装。其余客户端和安装路径见[完整支持列表](https://github.com/vercel-labs/skills/blob/main/docs/agents.md)。
 
 用 Node.js 22.20 或更新版本在目标项目里运行 Skills CLI。第一条交互选择客户端，第二条选择全部安装目标。`--copy` 使用文件副本，适用于 Windows 等不便创建符号链接的环境。[Skills CLI 安装文档](https://github.com/vercel-labs/skills/blob/main/docs/commands.md#skills-add)
 
 ```sh
-npx skills add n0Ne11/douyin-video-downloader --skill douyin-link-downloader --copy
-npx skills add n0Ne11/douyin-video-downloader --skill douyin-link-downloader --agent "*" --copy -y
+npx skills add n0Ne11/douyin-bilibili-downloader --skill douyin-link-downloader --copy
+npx skills add n0Ne11/douyin-bilibili-downloader --skill douyin-link-downloader --agent "*" --copy -y
 ```
 
 全量命令会写入共享目录和已有的客户端项目目录。首次使用某个客户端时，可以指定 `--agent` 单独安装。通过 Skills CLI 安装后，可运行 `npx skills update douyin-link-downloader` 更新。[Skills CLI 更新文档](https://github.com/vercel-labs/skills/blob/main/docs/commands.md#skills-update)
@@ -26,7 +28,7 @@ npx skills add ./douyin-link-downloader --skill douyin-link-downloader --copy
 
 ## 在支持 ZIP 或插件的客户端中导入
 
-从 [GitHub Releases](https://github.com/n0Ne11/douyin-video-downloader/releases/latest) 获取 `douyin-link-downloader-skill.zip`。
+从 [GitHub Releases](https://github.com/n0Ne11/douyin-bilibili-downloader/releases/latest) 获取 `douyin-link-downloader-skill.zip`。
 
 | 入口 | 使用的文件 | 操作 |
 | --- | --- | --- |
