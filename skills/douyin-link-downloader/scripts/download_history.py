@@ -66,6 +66,11 @@ class DownloadHistory:
                     signature TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS batch_signatures ON batch_runs (signature, id);
+                CREATE TABLE IF NOT EXISTS batch_numbers (
+                    batch_id INTEGER PRIMARY KEY,
+                    base INTEGER NOT NULL,
+                    reserved_until INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS batch_items (
                     batch_id INTEGER NOT NULL,
                     position INTEGER NOT NULL,
@@ -84,6 +89,16 @@ class DownloadHistory:
                     fingerprint TEXT NOT NULL,
                     PRIMARY KEY (post_id, mode, slot)
                 );
+                CREATE TABLE IF NOT EXISTS stream_parts (
+                    post_id TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    cache_file TEXT NOT NULL,
+                    validator TEXT NOT NULL,
+                    total INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    PRIMARY KEY (post_id, source_id)
+                );
             """)
 
     @contextmanager
@@ -99,9 +114,12 @@ class DownloadHistory:
         with self.connection() as connection:
             return self.verified_result(connection, key)
 
-    def begin_batch(self, links: list[str], *, still_only: bool, retry: bool) -> tuple[int, dict[int, BatchItem]]:
-        signature = hashlib.sha256(json.dumps([still_only, links]).encode("utf-8")).hexdigest()
+    def begin_batch(self, links: list[str], *, still_only: bool, retry: bool, append: bool = False):
+        # Preserve the original signature for batches created before --append.
+        identity = [still_only, links, "append"] if append else [still_only, links]
+        signature = hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
         previous = {}
+        base = 0
         with self.connection(write=True) as connection:
             attempt = connection.execute(
                 "INSERT INTO batch_runs (signature) VALUES (?)", (signature,)
@@ -111,7 +129,10 @@ class DownloadHistory:
                     "SELECT MAX(id) FROM batch_runs WHERE signature = ? AND id < ?", (signature, attempt)
                 ).fetchone()[0]
                 if parent is None:
-                    raise MissingBatchError("找不到这批输入的运行记录，请先用相同链接和输出目录正常运行一次")
+                    raise MissingBatchError("找不到这批输入的记录，请核对链接顺序、输出目录、--append 和 --still-only")
+                if append:
+                    base = connection.execute("SELECT base FROM batch_numbers WHERE batch_id = ?", (parent,)).fetchone()[0]
+                    connection.execute("UPDATE batch_numbers SET reserved_until = 0 WHERE batch_id = ?", (parent,))
                 connection.execute("""
                     INSERT INTO batch_items (batch_id, position, kind, post_id, result)
                     SELECT ?, position, kind, post_id, result FROM batch_items WHERE batch_id = ?
@@ -122,7 +143,19 @@ class DownloadHistory:
                         "SELECT position, kind, post_id, result FROM batch_items WHERE batch_id = ?", (attempt,)
                     )
                 }
-        return attempt, previous
+            elif append:
+                highest = max((int(match[1]) for item in self.output.iterdir()
+                               if (match := re.match(r"^([0-9]{2,9}) - ", item.name))), default=0)
+                reserved = connection.execute("SELECT MAX(reserved_until) FROM batch_numbers").fetchone()[0] or 0
+                base = max(highest, reserved)
+            if append:
+                connection.execute("INSERT INTO batch_numbers VALUES (?, ?, ?)", (attempt, base, base + len(links)))
+        return attempt, previous, base
+
+    def finish_append(self, attempt: int) -> None:
+        # Completed and duplicate entries already have files on disk.
+        with self.connection(write=True) as connection:
+            connection.execute("UPDATE batch_numbers SET reserved_until = 0 WHERE batch_id = ?", (attempt,))
 
     def save_batch_item(self, attempt: int, position: int, item: BatchItem) -> None:
         kind, post_id = item.post or (None, None)
@@ -185,6 +218,8 @@ class DownloadHistory:
                     "SELECT cache_file FROM album_parts WHERE post_id = ? AND mode = ?", key[1:]
                 )]
                 connection.execute("DELETE FROM album_parts WHERE post_id = ? AND mode = ?", key[1:])
+            elif key[0] == "video":
+                cached = self.pop_streams(connection, key[1])
         for cache_file in cached:
             self.remove_part_file(cache_file)
         result = {**info, "kind": key[0], "file": destination.name}
@@ -195,7 +230,7 @@ class DownloadHistory:
     def part_directory(self) -> Path:
         directory = self.output / ".douyin-parts"
         if directory.is_symlink() or directory.resolve() != directory:
-            raise OSError("Album cache is outside the output directory")
+            raise OSError("Media cache is outside the output directory")
         return directory
 
     def remove_part_file(self, name: str) -> None:
@@ -204,6 +239,101 @@ class DownloadHistory:
                 (self.part_directory() / name).unlink(missing_ok=True)
             except OSError:
                 pass
+
+    @staticmethod
+    def pop_streams(connection, post_id: str) -> list[str]:
+        names = [row[0] for row in connection.execute(
+            "SELECT cache_file FROM stream_parts WHERE post_id = ?", (post_id,)
+        )]
+        connection.execute("DELETE FROM stream_parts WHERE post_id = ?", (post_id,))
+        return names
+
+    def discard_streams(self, post_id: str) -> None:
+        with self.connection(write=True) as connection:
+            names = self.pop_streams(connection, post_id)
+        for name in names:
+            self.remove_part_file(name)
+
+    def stream_sizes(self, post_id: str) -> dict[str, int]:
+        with self.connection() as connection:
+            return dict(connection.execute("SELECT source_id, size FROM stream_parts WHERE post_id = ?", (post_id,)))
+
+    def restore_stream(self, post_id: str, source_id: str, target: Path):
+        """Copy only the committed prefix. A killed writer may have appended more bytes."""
+        with self.connection() as connection:
+            row = connection.execute("""
+                SELECT cache_file, validator, total, size, sha256 FROM stream_parts
+                WHERE post_id = ? AND source_id = ?
+            """, (post_id, source_id)).fetchone()
+        if not row:
+            return None
+        name, validator, total, size, checksum = row
+        if not re.fullmatch(r"[0-9a-f]{32}", name) or not 0 < size <= total:
+            return None
+        source = self.part_directory() / name
+        digest = hashlib.sha256()
+        try:
+            if source.is_symlink() or source.resolve() != source or not source.is_file():
+                return None
+            with source.open("rb") as saved, target.open("xb") as output:
+                remaining = size
+                while remaining:
+                    data = saved.read(min(remaining, 1024 * 1024))
+                    if not data:
+                        break
+                    output.write(data)
+                    digest.update(data)
+                    remaining -= len(data)
+        except FileNotFoundError:
+            # Another batch may have published the finished video.
+            return None
+        if remaining or digest.hexdigest() != checksum:
+            target.unlink()
+            return None
+        return validator, total, size, digest
+
+    def checkpoint_stream(self, post_id: str, source_id: str, source: Path, validator: str,
+                          total: int, size: int, checksum: str, *, final: bool) -> None:
+        """Keep a link to a private, append-only staging file, or copy once on filesystems without links."""
+        directory = self.part_directory()
+        directory.mkdir(exist_ok=True)
+        previous = None
+        created = None
+        try:
+            with self.connection(write=True) as connection:
+                row = connection.execute(
+                    "SELECT cache_file FROM stream_parts WHERE post_id = ? AND source_id = ?",
+                    (post_id, source_id)
+                ).fetchone()
+                if not row and self.verified_result(connection, ("video", post_id, "original")):
+                    return
+                if row and re.fullmatch(r"[0-9a-f]{32}", row[0]):
+                    previous = row[0]
+                cached = directory / previous if previous else None
+                if cached and not cached.is_symlink() and cached.is_file() and cached.samefile(source):
+                    name = previous
+                else:
+                    name = uuid4().hex
+                    destination = directory / name
+                    try:
+                        os.link(source, destination)
+                        created = name
+                    except OSError:
+                        if not final:
+                            return
+                        with destination.open("xb") as out, source.open("rb") as stream:
+                            created = name
+                            shutil.copyfileobj(stream, out)
+                connection.execute("""
+                    INSERT OR REPLACE INTO stream_parts (post_id, source_id, cache_file, validator, total, size, sha256)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (post_id, source_id, name, validator, total, size, checksum))
+        except BaseException:
+            if created:
+                self.remove_part_file(created)
+            raise
+        if previous and previous != name:
+            self.remove_part_file(previous)
 
     def restore_part(self, key: ArchiveKey, slot: str, source_id: str, directory: Path) -> bool:
         # Publication cannot remove the cached file while it is being restored.

@@ -11,9 +11,12 @@ from contextlib import suppress
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
+from threading import Event
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
+from bilibili_streams import select_tracks, source_id, transfer
 from download_errors import DownloadError
+from download_history import DownloadHistory
 
 
 SHORT_HOST = "b23.tv"
@@ -126,20 +129,17 @@ def ffmpeg_path() -> str:
         raise DownloadError("缺少 B 站音视频合并工具，请运行 setup.py --bilibili", "bilibili_setup_required") from error
 
 
-def command(video: Video, ffmpeg: str) -> list[str]:
+def command(video: Video) -> list[str]:
     return [sys.executable, "-I", "-X", "utf8", "-m", "yt_dlp", "--ignore-config", "--no-plugin-dirs",
             "--no-cache-dir", "--use-extractors", "BiliBili", "--no-playlist", "--playlist-items", "1",
-            "--socket-timeout", "25", "--retries", "0", "--fragment-retries", "0", "--extractor-retries", "0",
-            "--abort-on-unavailable-fragments", "--match-filters", "!is_live & availability =? public",
-            "--quiet", "--no-progress", "--color", "never", "--no-mtime", "--no-simulate",
-            "--ffmpeg-location", ffmpeg, "--format", "bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv[ext=mp4]",
-            "--merge-output-format", "mp4", "--output", "media.%(ext)s",
-            "--print", "after_move:%(.{id,title,duration,acodec})j", "--", video.url]
+            "--socket-timeout", "15", "--retries", "0", "--extractor-retries", "0",
+            "--match-filters", "!is_live & availability =? public", "--color", "never",
+            "--simulate", "--dump-single-json", "--", video.url]
 
 
 def transfer_error(stderr: str) -> DownloadError:
     reason = stderr.lower()
-    if "http error 429" in reason or "rate limit" in reason:
+    if "http error 429" in reason or "http error 412" in reason or "rate limit" in reason:
         return DownloadError("B 站或媒体服务器返回限流，请稍后重试", "rate_limited")
     if any(word in reason for word in ("http error 401", "http error 403", "login", "log in", "drm", "premium", "geo-restricted", "private video", "members only")):
         return DownloadError("B 站未开放这条作品的匿名下载", "access_denied")
@@ -158,7 +158,6 @@ async def stop_transfer(process) -> None:
     if process.returncode is not None:
         return
     if os.name == "nt":
-        # FFmpeg can be a child of the downloader during the final merge.
         taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
         with suppress(OSError):
             worker = await asyncio.create_subprocess_exec(str(taskkill), "/PID", str(process.pid), "/T", "/F",
@@ -175,26 +174,95 @@ async def stop_transfer(process) -> None:
     await process.wait()
 
 
-async def download(video: Video, stage: Path) -> tuple[Path, dict]:
+async def run_process(args: list[str], stage: Path, timeout: int) -> tuple[bytes, str]:
     flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
-    process = await asyncio.create_subprocess_exec(*command(video, ffmpeg_path()), cwd=stage,
-                                                   stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                                                   **flags)
+    process = await asyncio.create_subprocess_exec(*args, cwd=stage, stdout=asyncio.subprocess.PIPE,
+                                                   stderr=asyncio.subprocess.PIPE, **flags)
+    reader = asyncio.create_task(process.communicate())
     try:
-        stdout, stderr = await process.communicate()
-    except asyncio.CancelledError:
+        stdout, stderr = await asyncio.wait_for(asyncio.shield(reader), timeout)
+    except (asyncio.CancelledError, TimeoutError):
         await stop_transfer(process)
+        await asyncio.gather(reader, return_exceptions=True)
         raise
+    message = stderr.decode("utf-8", errors="replace")
     if process.returncode != 0:
-        raise transfer_error(stderr.decode("utf-8", errors="replace"))
-    media = stage / "media.mp4"
-    if not media.is_file() or media.resolve() != media:
-        raise transfer_error(stderr.decode("utf-8", errors="replace"))
+        raise transfer_error(message)
+    return stdout, message
+
+
+async def probe(video: Video, stage: Path) -> dict:
+    try:
+        stdout, message = await run_process(command(video), stage, 60)
+    except TimeoutError as error:
+        raise DownloadError("B 站作品信息读取超时", "network_timeout") from error
+    if "only the preview" in message.lower():
+        raise DownloadError("该 B 站视频仅提供试看", "access_denied")
     try:
         metadata = json.loads(stdout)
     except (UnicodeError, ValueError) as error:
-        raise DownloadError("B 站下载结果缺少可核对的作品信息") from error
+        raise transfer_error(message) from error
     match = RESULT_ID.fullmatch(str(metadata.get("id"))) if isinstance(metadata, dict) else None
     if match is None or match[1] != video.bvid or int(match[2] or "1") != video.part:
         raise DownloadError("下载结果与所选 B 站作品或分 P 不匹配")
-    return media, metadata
+    if (metadata.get("_type", "video") != "video" or metadata.get("is_live")
+            or metadata.get("availability") not in (None, "public")):
+        raise DownloadError("B 站未提供可匿名下载的普通视频", "access_denied")
+    return metadata
+
+
+async def download(video: Video, stage: Path, history: DownloadHistory, report) -> tuple[Path, dict]:
+    ffmpeg = ffmpeg_path()
+    metadata = await probe(video, stage)
+    sizes = await asyncio.to_thread(history.stream_sizes, video.key)
+    pictures, audio = select_tracks(metadata.get("formats") or [], sizes)
+    # One refresh can recover a temporarily missing rendition without repeating
+    # a long transfer. Never retry a refused or rate-limited request.
+    if sizes and not any(source_id(track) in sizes for track in pictures + audio):
+        report("上次的媒体流暂不可用，正在重新核对可续传的版本")
+        try:
+            refreshed = await probe(video, stage)
+            alternate, sound = select_tracks(refreshed.get("formats") or [], sizes)
+        except DownloadError as error:
+            if error.code not in {"network_timeout", "network_error"}:
+                raise
+        else:
+            if (alternate[0].get("height") == pictures[0].get("height")
+                    and any(source_id(track) in sizes for track in alternate + sound)):
+                metadata, pictures, audio = refreshed, alternate, sound
+    height = pictures[0].get("height")
+    report(f"正在下载 B 站画面（{height}p）" if height else "正在下载 B 站画面")
+    stop = Event()
+
+    async def fetch(tracks, label):
+        worker = asyncio.create_task(asyncio.to_thread(transfer, tracks, video, stage, label, report, history, stop))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            stop.set()
+            await asyncio.gather(worker, return_exceptions=True)
+            raise
+
+    details = {key: metadata.get(key) for key in ("id", "title", "duration")}
+    picture, chosen, resumed = await fetch(pictures, "视频")
+    if chosen.get("acodec") != "none" or not audio:
+        return picture, {**details, "acodec": chosen.get("acodec"), "resumed_bytes": resumed}
+    sound, soundtrack, sound_resumed = await fetch(audio, "音频")
+    report("正在合并 B 站音视频")
+    # Only feed local MP4 inputs to FFmpeg. Do not pass page data or signed URLs.
+    args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-n"]
+    for path in (picture, sound):
+        args += ["-protocol_whitelist", "file", "-f", "mov", "-i", path.name]
+    args += ["-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "media.mp4"]
+    try:
+        await run_process(args, stage, 300)
+    except TimeoutError as error:
+        raise DownloadError("B 站音视频合并超时") from error
+    except DownloadError as error:
+        history.discard_streams(video.key)
+        raise DownloadError("B 站音视频合并失败") from error
+    media = stage / "media.mp4"
+    if not media.is_file() or media.resolve() != media:
+        raise DownloadError("未生成 B 站 MP4 文件")
+    return media, {**details, "acodec": soundtrack.get("acodec") or "audio",
+                   "resumed_bytes": resumed + sound_resumed}

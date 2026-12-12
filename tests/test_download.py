@@ -21,6 +21,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "douyin-link-downloader" / "scripts"))
 import download
+import download_http
 
 
 SILENT = "https://media.douyin.com/test/silent.mp4"
@@ -315,7 +316,7 @@ class DownloadTests(unittest.TestCase):
         link = public_link("101")
         page = download.Post("video", "101").share_page
         self.failures[page] = HTTPError(page, 429, "Too Many Requests", {"Retry-After": "5"}, None)
-        with patch.object(download, "time", return_value=100):
+        with patch.object(download_http, "time", return_value=100):
             first, = self.batch(link)
         self.assertEqual(first["error_code"], "rate_limited")
         self.assertEqual(first["retry_at"], 105)

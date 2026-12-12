@@ -14,7 +14,10 @@ def main():
                         help="Virtual environment directory, relative to the current project by default")
     parser.add_argument("--no-browser", action="store_true",
                         help="Install the Python dependencies without downloading Chromium")
-    parser.add_argument("--bilibili", action="store_true", help="Also install the Bilibili MP4 download tools")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--bilibili", action="store_true", help="Also install the Bilibili MP4 download tools")
+    mode.add_argument("--bilibili-only", action="store_true",
+                      help="Install only the Bilibili tools and video validation, without Playwright or Pillow")
     args = parser.parse_args()
     if sys.version_info < (3, 11):
         parser.error("Python 3.11 or later is required; Python 3.12 is tested.")
@@ -25,8 +28,9 @@ def main():
             parser.error("--venv must be a virtual environment or an empty directory")
     interpreter = location / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     skill = Path(__file__).resolve().parents[1]
-    requirements = ["-r", str(skill / "requirements.txt")]
-    if args.bilibili:
+    base = "requirements-video.txt" if args.bilibili_only else "requirements.txt"
+    requirements = ["-r", str(skill / base)]
+    if args.bilibili or args.bilibili_only:
         requirements.extend(["-r", str(skill / "requirements-bilibili.txt")])
     browser_environment = dict(os.environ)
     browser_environment.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(location / "playwright-browsers"))
@@ -39,7 +43,7 @@ def main():
              *requirements],
             check=True,
         )
-        if not args.no_browser:
+        if not (args.no_browser or args.bilibili_only):
             subprocess.run(
                 [str(interpreter), "-m", "playwright", "install", "--only-shell", "chromium"],
                 env=browser_environment,

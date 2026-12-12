@@ -7,13 +7,14 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from urllib.error import HTTPError
 
 import test_download as fixtures
+import bilibili_streams
 
 
 download = fixtures.download
 bilibili = download.bilibili
-transfer_video = bilibili.download
 BVID = "BV" + "1TestVid00"
 BILI = f"https://www.bilibili.com/video/{BVID}/"
 SHORT = "https://b23.tv/" + "fixture"
@@ -47,7 +48,7 @@ class BilibiliTests(unittest.TestCase):
             return fixtures.FixtureResponse(self.video)
         raise AssertionError(f"Unexpected fixture request: {url}")
 
-    async def save_video(self, video, stage):
+    async def save_video(self, video, stage, history, report):
         media = stage / "media.mp4"
         media.write_bytes(self.video)
         return media, {"id": f"{video.bvid}_p{video.part}", "title": "A public video", "duration": 1,
@@ -80,6 +81,43 @@ class BilibiliTests(unittest.TestCase):
         self.assertEqual((first["part"], second["part"]), (1, 2))
         self.assertNotEqual(first["file"], second["file"])
         self.assertEqual(self.transfer.await_count, 2)
+
+    def test_append_continues_a_mixed_collection_and_retry_keeps_the_gap(self):
+        (self.output / "08 - Existing photo set").mkdir()
+        (self.output / "09 - Old title.mp4").write_bytes(self.video)
+        self.transfer.side_effect = download.DownloadError("Test timeout", "network_timeout")
+        first, second = self.batch(BILI, DOUYIN, append=True)
+        self.assertEqual(first["status"], "failed")
+        self.assertTrue(second["file"].startswith("11 - "))
+        self.transfer.side_effect = self.save_video
+        later, = self.batch(BILI + "?p=2", append=True)
+        self.assertTrue(later["file"].startswith("12 - "))
+        first, second = self.batch(BILI, DOUYIN, append=True, retry_failed=True)
+        self.assertTrue(first["file"].startswith("10 - "))
+        self.assertTrue(second["reused"])
+        self.assertEqual([first["input"], second["input"]], [1, 2])
+        with self.assertRaises(download.MissingBatchError):
+            self.batch(BILI, DOUYIN, retry_failed=True)
+
+    def test_append_reserves_last_failed_position_and_releases_duplicate_tail(self):
+        self.transfer.side_effect = download.DownloadError("Test timeout", "network_timeout")
+        self.batch(DOUYIN, BILI, append=True)
+        self.transfer.side_effect = self.save_video
+        later, duplicate = self.batch(SHORT, SHORT, append=True)
+        self.assertTrue(later["file"].startswith("03 - "))
+        self.assertEqual(later["file"], duplicate["file"])
+        next_row, = self.batch(BILI + "?p=3", append=True)
+        self.assertTrue(next_row["file"].startswith("04 - "))
+        _, retried = self.batch(DOUYIN, BILI, append=True, retry_failed=True)
+        self.assertTrue(retried["file"].startswith("02 - "))
+
+    def test_append_in_two_simultaneous_batches_has_distinct_prefixes(self):
+        async def simultaneous():
+            return await asyncio.gather(download.run_batch([BILI], self.output, append=True),
+                                        download.run_batch([DOUYIN], self.output, append=True))
+
+        rows = asyncio.run(simultaneous())
+        self.assertEqual({batch[0]["file"][:2] for batch in rows}, {"01", "02"})
 
     def test_retry_failed_reuses_both_sites_and_keeps_bili_dispatch(self):
         self.transfer.side_effect = download.DownloadError("Test timeout", "network_timeout")
@@ -118,7 +156,7 @@ class BilibiliTests(unittest.TestCase):
         self.assertEqual(two["status"], "ok")
 
     def test_command_ignores_local_config_and_pins_part(self):
-        cmd = bilibili.command(bilibili.Video(BVID, 2), "ffmpeg")
+        cmd = bilibili.command(bilibili.Video(BVID, 2))
         self.assertIn("-I", cmd)
         self.assertIn("--ignore-config", cmd)
         self.assertIn("--no-plugin-dirs", cmd)
@@ -127,12 +165,26 @@ class BilibiliTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--use-extractors") + 1], "BiliBili")
         self.assertEqual(cmd[-1], BILI + "?p=2")
 
+    def test_track_request_sends_only_approved_headers_and_stops_on_412(self):
+        url = "https://media.bilivideo.com/sample.mp4"
+        track = {"url": url, "http_headers": {"Cookie": "sample", "Authorization": "sample"}}
+        with patch.object(bilibili_streams, "build_opener") as build:
+            opener = build.return_value
+            opener.open.side_effect = HTTPError(url, 412, "Stop", {}, None)
+            with self.assertRaises(download.DownloadError) as caught:
+                bilibili_streams.open_stream(track, BILI, 1024)
+            self.assertEqual(caught.exception.code, "rate_limited")
+            request = opener.open.call_args.args[0]
+            self.assertEqual(request.headers["Range"], "bytes=1024-")
+            self.assertNotIn("Cookie", request.headers)
+            self.assertNotIn("Authorization", request.headers)
+            self.assertEqual(opener.open.call_args.kwargs["timeout"], 15)
+
     def test_wrong_part_is_not_accepted_as_finished(self):
         media = self.output / "media.mp4"
         media.write_bytes(self.video)
         response = json.dumps({"id": BVID + "_p1", "title": "Other part"}).encode()
         child = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(response, b"")))
-        with patch.object(bilibili, "ffmpeg_path", return_value="ffmpeg"), \
-                patch.object(bilibili.asyncio, "create_subprocess_exec", new=AsyncMock(return_value=child)):
+        with patch.object(bilibili.asyncio, "create_subprocess_exec", new=AsyncMock(return_value=child)):
             with self.assertRaisesRegex(download.DownloadError, "分 P 不匹配"):
-                asyncio.run(transfer_video(bilibili.Video(BVID, 2), self.output))
+                asyncio.run(bilibili.probe(bilibili.Video(BVID, 2), self.output))

@@ -13,21 +13,18 @@ import sys
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
-from email.utils import parsedate_to_datetime
 from functools import partial
-from http.client import HTTPException
 from pathlib import Path
 from time import monotonic, time
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request, build_opener
 from uuid import uuid4
 
 import av
-from PIL import Image
 
 import bilibili
 from download_errors import DownloadError
+from download_http import AllowedRedirects, request_errors, status_error
 from download_history import ArchiveKey, BatchItem, DownloadHistory, MissingBatchError
 
 
@@ -51,43 +48,7 @@ IMAGE_EXTENSION = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "AVIF": "avif",
 Report = Callable[[str], None]
 
 
-def retry_time(value: str | None) -> int | None:
-    if not value:
-        return None
-    try:
-        value = value.strip()
-        return int(time()) + int(value) if value.isdecimal() else int(parsedate_to_datetime(value).timestamp())
-    except (TypeError, ValueError, OverflowError, OSError):
-        return None
-
-
-def status_error(status: int, retry_after: str | None) -> DownloadError:
-    if status == 429:
-        return DownloadError("作品页或媒体服务器返回限流，请稍后重试", "rate_limited", retry_time(retry_after))
-    if status in {401, 403}:
-        return DownloadError(f"作品或媒体请求被拒绝（HTTP {status}）", "access_denied")
-    if status in {404, 410}:
-        return DownloadError(f"作品或媒体地址不可用（HTTP {status}）", "unavailable")
-    if status in {408, 504}:
-        return DownloadError(f"页面或媒体请求超时（HTTP {status}）", "network_timeout")
-    return DownloadError(f"页面或媒体请求失败（HTTP {status}）", "network_error")
-
-
-@contextmanager
-def request_errors():
-    try:
-        yield
-    except HTTPError as error:
-        retry_after = error.headers.get("Retry-After") if error.headers else None
-        raise status_error(error.code, retry_after) from error
-    except (OSError, HTTPException) as error:
-        reason = error.reason if isinstance(error, URLError) else error
-        if isinstance(reason, TimeoutError):
-            raise DownloadError("页面或媒体请求超时", "network_timeout") from error
-        raise DownloadError("页面或媒体连接失败", "network_error") from error
-
-
-DECODE_ERRORS = (OSError, ValueError, av.error.FFmpegError, Image.DecompressionBombError)
+DECODE_ERRORS = (OSError, ValueError, av.error.FFmpegError)
 CANDIDATE_ERRORS = (*DECODE_ERRORS, DownloadError)
 
 
@@ -117,16 +78,6 @@ def allowed_url(url: str, *, media: bool = False) -> bool:
     if not media:
         return host in PAGE_HOSTS
     return any(host == domain or host.endswith("." + domain) for domain in MEDIA_DOMAINS)
-
-
-class AllowedRedirects(HTTPRedirectHandler):
-    def __init__(self, allow: Callable[[str], bool]):
-        self.allow = allow
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not self.allow(newurl):
-            raise DownloadError("跳转目标超出了作品或媒体域名范围", "invalid_link")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def open_url(url: str, *, media: bool = False):
@@ -396,7 +347,7 @@ def stream_to(url: str, filename: Path, label: str, report: Report) -> None:
         raise DownloadError("媒体传输不完整")
 
 
-def inspect_video(path: Path) -> tuple[float, bool]:
+def inspect_video(path: Path, *, details: dict | None = None) -> tuple[float, bool]:
     with av.open(str(path)) as container:
         if "mp4" not in container.format.name.split(",") or not container.streams.video:
             raise DownloadError("当前候选地址未提供含画面的 MP4")
@@ -419,6 +370,10 @@ def inspect_video(path: Path) -> tuple[float, bool]:
         if len(decoded) != len(streams):
             raise DownloadError("无法解码视频画面或现有音轨")
         check_video_end(container, video, duration, first_video_time)
+        if details is not None:
+            audio = container.streams.audio
+            details.update(width=video.width, height=video.height, bytes=path.stat().st_size,
+                           vcodec=video.codec_context.name, acodec=audio[0].codec_context.name if audio else None)
         return duration, "audio" in decoded
 
 
@@ -464,13 +419,14 @@ def audio_expected(video: dict) -> bool:
 
 
 def video_info(path: Path, video: dict) -> dict:
-    duration, has_audio = inspect_video(path)
+    details = {}
+    duration, has_audio = inspect_video(path, details=details)
     expected = nonnegative_number(video.get("duration")) / 1000
     if expected and abs(duration - expected) > 2:
         raise DownloadError("文件时长与播放器不一致")
     if not has_audio and audio_expected(video):
         raise DownloadError("作品标有音轨，但文件未提供音轨")
-    return {"seconds": round(duration, 2), "audio": has_audio}
+    return {"seconds": round(duration, 2), "audio": has_audio, **details}
 
 
 def checked_candidate(url: str, filename: Path, label: str, report: Report, verify):
@@ -535,12 +491,19 @@ def album_slides(detail: dict, *, still_only: bool) -> list[AlbumSlide]:
 
 
 def image_extension(path: Path) -> str:
-    with Image.open(path) as picture:
-        extension = IMAGE_EXTENSION.get(picture.format)
-        if extension is None:
-            raise DownloadError("图片格式不受支持")
-        picture.load()
-        return extension
+    try:
+        from PIL import Image
+    except ImportError as error:
+        raise DownloadError("图文需要 Pillow，请运行 setup.py 补装抖音依赖", "image_setup_required") from error
+    try:
+        with Image.open(path) as picture:
+            extension = IMAGE_EXTENSION.get(picture.format)
+            if extension is None:
+                raise DownloadError("图片格式不受支持")
+            picture.load()
+            return extension
+    except Image.DecompressionBombError as error:
+        raise DownloadError("图片像素超出可安全解码的范围") from error
 
 
 def save_still(urls: list[str], candidate: Path, label: str, report: Report) -> str:
@@ -549,7 +512,7 @@ def save_still(urls: list[str], candidate: Path, label: str, report: Report) -> 
         try:
             return checked_candidate(url, candidate, label, report, image_extension)
         except DownloadError as error:
-            if error.code == "rate_limited":
+            if error.code in {"rate_limited", "image_setup_required"}:
                 raise DownloadError(f"{label}下载失败，{error}", error.code, error.retry_at) from error
             errors.append(error)
     raise candidate_failure(errors, label)
@@ -687,18 +650,22 @@ def record_bilibili(media: Path, metadata: dict, video: bilibili.Video, number: 
                 "has_audio": isinstance(audio_codec, str) and audio_codec.lower() not in {"", "na", "none"}}
     try:
         info = video_info(media, expected)
-    except DECODE_ERRORS as error:
+    except CANDIDATE_ERRORS as error:
+        history.discard_streams(video.key)
         raise DownloadError("B 站 MP4 未通过媒体校验") from error
     info.update(platform="bilibili", video_id=video.bvid, part=video.part)
     name = output_name(str(metadata.get("title") or ""), number, video.key, "B 站视频") + ".mp4"
-    return history.record(key, media, info, name=name)
+    result = history.record(key, media, info, name=name)
+    if not result.get("reused"):
+        result["resumed_bytes"] = metadata.get("resumed_bytes", 0)
+    return result
 
 
 async def publish_bilibili(key: ArchiveKey, number: int, history: DownloadHistory, report: Report) -> dict:
     video = bilibili.Video.from_key(key[1])
     report(f"正在下载 B 站视频 P{video.part}")
     with staging_directory(history.output) as directory:
-        media, metadata = await bilibili.download(video, directory)
+        media, metadata = await bilibili.download(video, directory, history, report)
         report("正在校验 B 站视频")
         verification = asyncio.create_task(asyncio.to_thread(record_bilibili, media, metadata, video, number, history, key))
         try:
@@ -727,11 +694,12 @@ def batch_rows(items: list[BatchItem]) -> list[dict]:
 
 
 async def run_batch(links: list[str], output: Path, *, still_only: bool = False,
-                    retry_failed: bool = False, adopt_existing: bool = False) -> list[dict]:
+                    retry_failed: bool = False, adopt_existing: bool = False, append: bool = False) -> list[dict]:
     if not links:
         return []
     history = await asyncio.to_thread(DownloadHistory, output)
-    attempt, previous = await asyncio.to_thread(history.begin_batch, links, still_only=still_only, retry=retry_failed)
+    attempt, previous, base = await asyncio.to_thread(
+        history.begin_batch, links, still_only=still_only, retry=retry_failed, append=append)
     resolve_slots = asyncio.Semaphore(3)
     download_slots = asyncio.Semaphore(3)
     scheduled = {}
@@ -759,7 +727,7 @@ async def run_batch(links: list[str], output: Path, *, still_only: bool = False,
                 result = await asyncio.to_thread(history.lookup, key)
                 if post.kind == "bilibili":
                     if result is None:
-                        result = await publish_bilibili(key, number, history, report)
+                        result = await publish_bilibili(key, base + number, history, report)
                     return {"status": "ok", **result}
                 if result is None:
                     other = "note" if post.kind == "video" else "video"
@@ -770,7 +738,7 @@ async def run_batch(links: list[str], output: Path, *, still_only: bool = False,
                     detail = await post_data(fallback, post, report)
                     kind = media_kind(detail) or post.kind
                     key = archive_key(kind, post.id)
-                    result = await asyncio.to_thread(publish_files, detail, key, number, history, report,
+                    result = await asyncio.to_thread(publish_files, detail, key, base + number, history, report,
                                                      adopt_existing=adopt_existing)
                 return {"status": "ok", **result}
 
@@ -813,7 +781,10 @@ async def run_batch(links: list[str], output: Path, *, still_only: bool = False,
 
         items = [asyncio.create_task(process(number, url)) for number, url in enumerate(links, 1)]
         try:
-            return batch_rows(await asyncio.gather(*items))
+            rows = batch_rows(await asyncio.gather(*items))
+            if append and all(row["status"] == "ok" for row in rows):
+                await asyncio.to_thread(history.finish_append, attempt)
+            return rows
         finally:
             tasks = [*items, *scheduled.values(), *resolutions.values()]
             for task in tasks:
@@ -826,6 +797,7 @@ def main() -> int:
     parser.add_argument("shares", nargs="*", help="分享文案或作品链接")
     parser.add_argument("--input", type=Path, help="UTF-8 分享文案文件。省略时可从标准输入读取")
     parser.add_argument("--output", type=Path, default=Path("downloads"), help="输出目录")
+    parser.add_argument("--append", action="store_true", help="接着输出目录的已有编号保存，续跑时保留原编号")
     parser.add_argument("--still-only", action="store_true", help="图文只保存可用的静态图片")
     parser.add_argument("--retry-failed", action="store_true", help="用相同链接和输出选项续跑上一批失败或中断的条目")
     parser.add_argument("--adopt-existing", action="store_true", help="已核对旧文件的来源后，允许采纳符合旧版命名的文件")
@@ -844,7 +816,8 @@ def main() -> int:
         if local_browsers.is_dir():
             os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(local_browsers))
         results = asyncio.run(run_batch(links, output, still_only=args.still_only,
-                                       retry_failed=args.retry_failed, adopt_existing=args.adopt_existing))
+                                       retry_failed=args.retry_failed, adopt_existing=args.adopt_existing,
+                                       append=args.append))
     except MissingBatchError as error:
         print(str(error), file=sys.stderr)
         return 1

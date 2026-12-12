@@ -10,8 +10,11 @@ SKILL_NAME = "douyin-link-downloader"
 SKILL_FILES = (
     "SKILL.md",
     "requirements.txt",
+    "requirements-video.txt",
     "requirements-bilibili.txt",
     "scripts/bilibili.py",
+    "scripts/bilibili_streams.py",
+    "scripts/download_http.py",
     "scripts/download.py",
     "scripts/download_errors.py",
     "scripts/download_history.py",
